@@ -482,6 +482,7 @@ ${constructFromDriveItemToEntityError(x)}`
 class MyAuthProvider implements AuthenticationProvider {
   onedriveConfig: OnedriveConfig;
   saveUpdatedConfigFunc: () => Promise<any>;
+  private refreshPromise: Promise<string> | null = null;
   constructor(
     onedriveConfig: OnedriveConfig,
     saveUpdatedConfigFunc: () => Promise<any>
@@ -501,29 +502,48 @@ class MyAuthProvider implements AuthenticationProvider {
     const currentTs = Date.now();
     if (this.onedriveConfig.accessTokenExpiresAtTime > currentTs) {
       return this.onedriveConfig.accessToken;
-    } else {
-      // use refreshToken to refresh
-      const r = await sendRefreshTokenReq(
-        this.onedriveConfig.clientID,
-        this.onedriveConfig.authority,
-        this.onedriveConfig.refreshToken
-      );
-      if ((r as any).error !== undefined) {
-        const r2 = r as AccessCodeResponseFailedType;
-        throw Error(
-          `Error while refreshing accessToken: ${r2.error}, ${r2.error_codes}: ${r2.error_description}`
-        );
-      }
-      const r2 = r as AccessCodeResponseSuccessfulType;
-      this.onedriveConfig.accessToken = r2.access_token;
-      this.onedriveConfig.refreshToken = r2.refresh_token!;
-      this.onedriveConfig.accessTokenExpiresInSeconds = r2.expires_in;
-      this.onedriveConfig.accessTokenExpiresAtTime =
-        currentTs + r2.expires_in * 1000 - 60 * 2 * 1000;
-      await this.saveUpdatedConfigFunc();
-      console.info("Onedrive accessToken updated");
-      return this.onedriveConfig.accessToken;
     }
+
+    if (this.refreshPromise !== null) {
+      return await this.refreshPromise;
+    }
+
+    this.refreshPromise = (async () => {
+      try {
+        const nowTs = Date.now();
+        if (this.onedriveConfig.accessTokenExpiresAtTime > nowTs) {
+          return this.onedriveConfig.accessToken;
+        }
+        const r = await retryWithBackoff(
+          () =>
+            sendRefreshTokenReq(
+              this.onedriveConfig.clientID,
+              this.onedriveConfig.authority,
+              this.onedriveConfig.refreshToken
+            ),
+          { hint: "onedrive: refresh accessToken" }
+        );
+        if ((r as any).error !== undefined) {
+          const r2 = r as AccessCodeResponseFailedType;
+          throw Error(
+            `Error while refreshing accessToken: ${r2.error}, ${r2.error_codes}: ${r2.error_description}`
+          );
+        }
+        const r2 = r as AccessCodeResponseSuccessfulType;
+        this.onedriveConfig.accessToken = r2.access_token;
+        this.onedriveConfig.refreshToken = r2.refresh_token!;
+        this.onedriveConfig.accessTokenExpiresInSeconds = r2.expires_in;
+        this.onedriveConfig.accessTokenExpiresAtTime =
+          Date.now() + r2.expires_in * 1000 - 60 * 2 * 1000;
+        await this.saveUpdatedConfigFunc();
+        console.info("Onedrive accessToken updated");
+        return this.onedriveConfig.accessToken;
+      } finally {
+        this.refreshPromise = null;
+      }
+    })();
+
+    return await this.refreshPromise;
   }
 }
 
@@ -724,6 +744,15 @@ export class FakeFsOnedrive extends FakeFs {
             Authorization: `Bearer ${await this.authGetter.getAccessToken()}`,
           },
         });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          const err: any = new Error(
+            `OneDrive PUT failed with status ${res.status}: ${errText.slice(0, 200)}`
+          );
+          err.status = res.status;
+          err.headers = res.headers;
+          throw err;
+        }
         return (await res.json()) as DriveItem | UploadSession;
       }
     }, { hint: `onedrive: put ${pathFragOrig}` });
@@ -744,43 +773,38 @@ export class FakeFsOnedrive extends FakeFs {
     rangeEnd: number,
     size: number
   ) {
-    const theUrl = this._buildUrl(pathFragOrig);
-    console.debug(
-      `putUint8ArrayByRange, theUrl=${theUrl}, range=${rangeStart}-${
-        rangeEnd - 1
-      }, len=${rangeEnd - rangeStart}, size=${size}`
+    return await retryWithBackoff(
+      async () => {
+        const theUrl = this._buildUrl(pathFragOrig);
+        console.debug(
+          `putUint8ArrayByRange, theUrl=${theUrl}, range=${rangeStart}-${
+            rangeEnd - 1
+          }, len=${rangeEnd - rangeStart}, size=${size}`
+        );
+        // NO AUTH HEADER here!
+        const res = await fetch(theUrl, {
+          method: "PUT",
+          body: payload.subarray(rangeStart, rangeEnd),
+          headers: {
+            "Content-Length": `${rangeEnd - rangeStart}`,
+            "Content-Range": `bytes ${rangeStart}-${rangeEnd - 1}/${size}`,
+            "Content-Type": DEFAULT_CONTENT_TYPE,
+            /* "Cache-Control": "no-cache", not allowed here!!! */
+          },
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          const err: any = new Error(
+            `OneDrive range PUT failed with status ${res.status}: ${errText.slice(0, 200)}`
+          );
+          err.status = res.status;
+          err.headers = res.headers;
+          throw err;
+        }
+        return (await res.json()) as DriveItem | UploadSession;
+      },
+      { hint: `onedrive: putRange ${rangeStart}-${rangeEnd - 1}` }
     );
-    // NO AUTH HEADER here!
-    // TODO:
-    // 20220401: On Android, requestUrl has issue that text becomes base64.
-    // Use fetch everywhere instead!
-    // biome-ignore lint/correctness/noConstantCondition: hard code
-    if (false /*VALID_REQURL*/) {
-      const res = await requestUrl({
-        url: theUrl,
-        method: "PUT",
-        body: bufferToArrayBuffer(payload.subarray(rangeStart, rangeEnd)),
-        contentType: DEFAULT_CONTENT_TYPE,
-        headers: {
-          // no "Content-Length" allowed here
-          "Content-Range": `bytes ${rangeStart}-${rangeEnd - 1}/${size}`,
-          /* "Cache-Control": "no-cache", not allowed here!!! */
-        },
-      });
-      return res.json as DriveItem | UploadSession;
-    } else {
-      const res = await fetch(theUrl, {
-        method: "PUT",
-        body: payload.subarray(rangeStart, rangeEnd),
-        headers: {
-          "Content-Length": `${rangeEnd - rangeStart}`,
-          "Content-Range": `bytes ${rangeStart}-${rangeEnd - 1}/${size}`,
-          "Content-Type": DEFAULT_CONTENT_TYPE,
-          /* "Cache-Control": "no-cache", not allowed here!!! */
-        },
-      });
-      return (await res.json()) as DriveItem | UploadSession;
-    }
   }
 
   /**

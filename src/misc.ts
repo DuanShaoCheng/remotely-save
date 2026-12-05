@@ -545,14 +545,52 @@ export interface RetryOptions {
 }
 
 const DEFAULT_RETRYABLE_STATUS_CODES = [429, 500, 502, 503, 504];
+const TRANSIENT_NETWORK_ERR_RE =
+  /(failed to fetch|networkerror|net::err_|econnreset|econnrefused|etimedout|epipe|socket hang up|timed out|timeout|temporarily unavailable)/i;
+
+const extractHttpStatus = (e: unknown): number | undefined => {
+  const direct =
+    (e as any)?.status ??
+    (e as any)?.statusCode ??
+    (e as any)?.response?.status;
+  if (typeof direct === "number" && Number.isFinite(direct)) {
+    return direct;
+  }
+  const msg = typeof (e as any)?.message === "string" ? (e as any).message : "";
+  const match = msg.match(/\bstatus(?:\s+code)?[:=\s]+(\d{3})\b/i);
+  if (match) {
+    return Number.parseInt(match[1], 10);
+  }
+  return undefined;
+};
+
+const extractRetryAfterSeconds = (e: unknown): number | undefined => {
+  const headers = (e as any)?.headers ?? (e as any)?.response?.headers;
+  if (!headers) return undefined;
+  const raw =
+    typeof headers.get === "function"
+      ? headers.get("retry-after")
+      : headers["retry-after"] ?? headers["Retry-After"];
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(String(raw), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+};
+
+const isTransientNetworkError = (e: unknown): boolean => {
+  const msg =
+    typeof (e as any)?.message === "string"
+      ? (e as any).message
+      : String(e ?? "");
+  return TRANSIENT_NETWORK_ERR_RE.test(msg);
+};
 
 export async function retryWithBackoff<T>(
   fn: () => Promise<T>,
   opts?: RetryOptions
 ): Promise<T> {
-  const maxRetries = opts?.maxRetries ?? 4;
+  const maxRetries = opts?.maxRetries ?? 6;
   const baseDelay = opts?.baseDelay ?? 1000;
-  const maxDelay = opts?.maxDelay ?? 30000;
+  const maxDelay = opts?.maxDelay ?? 120000;
   const retryableCodes = opts?.retryableStatusCodes ?? DEFAULT_RETRYABLE_STATUS_CODES;
   const hint = opts?.hint ?? "";
 
@@ -567,25 +605,27 @@ export async function retryWithBackoff<T>(
       return await fn();
     } catch (e: unknown) {
       lastError = e;
-      const status = (e as any)?.status ?? (e as any)?.statusCode ?? (e as any)?.response?.status;
-      if (status === undefined || !retryableCodes.includes(status)) {
+      const status = extractHttpStatus(e);
+      const retryableStatus =
+        status !== undefined && retryableCodes.includes(status);
+      const retryableNetwork =
+        status === undefined && isTransientNetworkError(e);
+      if (!retryableStatus && !retryableNetwork) {
         throw e;
       }
       if (attempt === maxRetries) {
         console.error(
-          `${hint}: all ${maxRetries} retries exhausted for status ${status}`
+          `${hint}: all ${maxRetries} retries exhausted for ${status ?? "network error"}`
         );
         throw e;
       }
-      const retryAfter = (e as any)?.headers?.["retry-after"]
-        ? parseInt((e as any).headers["retry-after"], 10)
-        : undefined;
+      const retryAfter = extractRetryAfterSeconds(e);
       const fallback = baseDelay * Math.pow(2, attempt);
       const minDelay = Math.max(retryAfter ? retryAfter * 1000 : 0, fallback);
-      const jitter = Math.random() * minDelay * 0.8;
+      const jitter = Math.random() * Math.min(minDelay * 0.5, 5000);
       const waitMs = Math.min(minDelay + jitter, maxDelay);
       console.warn(
-        `${hint}: got ${status}, waiting ${Math.round(waitMs)}ms before retry`
+        `${hint}: got ${status ?? "network error"}, waiting ${Math.round(waitMs)}ms before retry`
       );
       await delay(waitMs);
     }
