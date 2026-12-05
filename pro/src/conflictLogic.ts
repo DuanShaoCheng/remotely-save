@@ -15,9 +15,9 @@ import {
   patch,
 } from "node-diff3";
 import type { Entity } from "../../src/baseTypes";
+import { MERGABLE_SIZE } from "../../src/baseTypes";
 import { copyFile } from "../../src/copyLogic";
 import type { FakeFs } from "../../src/fsAll";
-import { MERGABLE_SIZE } from "./baseTypesPro";
 
 export function isMergable(a: Entity, b?: Entity) {
   if (b !== undefined && a.key !== b.key) {

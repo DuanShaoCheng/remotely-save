@@ -77,7 +77,6 @@ export const generateClearDupFilesSettingsPart = (
           plugin.settings.syncBookmarks ?? false,
           app.vault.configDir,
           plugin.manifest.id,
-          undefined,
           plugin.settings.deleteToWhere ?? "system"
         );
 
