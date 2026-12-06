@@ -21,7 +21,11 @@ import type {
   RemotelySavePluginSettings,
   SyncTriggerSourceType,
 } from "./baseTypes";
-import { COMMAND_CALLBACK, COMMAND_CALLBACK_ONEDRIVE } from "./baseTypes";
+import {
+  COMMAND_CALLBACK,
+  COMMAND_CALLBACK_ONEDRIVE,
+  COMMAND_URI,
+} from "./baseTypes";
 import { messyConfigToNormal, normalConfigToMessy } from "./configPersist";
 import { exportVaultSyncPlansToFiles } from "./debugMode";
 import { FakeFsEncrypt } from "./fsEncrypt";
@@ -36,6 +40,7 @@ import {
 import { DEFAULT_WEBDAV_CONFIG } from "./fsWebdav";
 import { I18n } from "./i18n";
 import type { LangTypeAndAuto, TransItemType } from "./i18n";
+import { importSettingsUri, mergeImportedSettings } from "./importExport";
 import {
   type InternalDBs,
   clearAllLoggerOutputRecords,
@@ -506,6 +511,21 @@ export default class RemotelySavePlugin extends Plugin {
 
     // must AFTER preparing DB
     this.enableAutoClearSyncPlanHist();
+
+    this.registerObsidianProtocolHandler(COMMAND_URI, async (inputParams) => {
+      const parsed = importSettingsUri(inputParams, this.app.vault.getName());
+      if (parsed.status === "error" || parsed.result === undefined) {
+        new Notice(parsed.message);
+      } else {
+        this.settings = mergeImportedSettings(this.settings, parsed.result);
+        await this.saveSettings();
+        new Notice(
+          t("protocol_saveqr", {
+            manifestName: this.manifest.name,
+          })
+        );
+      }
+    });
 
     this.registerObsidianProtocolHandler(
       COMMAND_CALLBACK,

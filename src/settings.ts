@@ -14,6 +14,7 @@ import type {
   EmptyFolderCleanType,
   SUPPORTED_SERVICES_TYPE,
   SUPPORTED_SERVICES_TYPE_WITH_REMOTE_BASE_DIR,
+  SettingsExportType,
   SyncDirectionType,
   WebdavAuthType,
 } from "./baseTypes";
@@ -29,6 +30,12 @@ import {
 } from "./fsOnedrive";
 import type { TransItemType } from "./i18n";
 import {
+  exportSettingsUri,
+  importSettingsUri,
+  mergeImportedSettings,
+  parseUriByHand,
+} from "./importExport";
+import {
   clearAllPrevSyncRecordByVault,
   clearAllSyncPlanRecords,
   destroyDBs,
@@ -41,6 +48,69 @@ import {
   checkHasSpecialCharForDir,
   stringToFragment,
 } from "./misc";
+
+class ExportSettingsUriModal extends Modal {
+  plugin: RemotelySavePlugin;
+  exportFields: SettingsExportType;
+
+  constructor(
+    app: App,
+    plugin: RemotelySavePlugin,
+    exportFields: SettingsExportType
+  ) {
+    super(app);
+    this.plugin = plugin;
+    this.exportFields = exportFields;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const t = (x: TransItemType, vars?: any) => {
+      return this.plugin.i18n.t(x, vars);
+    };
+
+    const { rawUri } = exportSettingsUri(
+      this.plugin.settings,
+      this.app.vault.getName(),
+      this.plugin.manifest.version,
+      this.exportFields
+    );
+
+    const div = contentEl.createDiv();
+    t("modal_qr_shortdesc")
+      .split("\n")
+      .forEach((line) => {
+        div.createEl("p", { text: line });
+      });
+
+    const textArea = div.createEl("textarea");
+    textArea.value = rawUri;
+    textArea.readOnly = true;
+    textArea.rows = 6;
+    textArea.style.width = "100%";
+    textArea.style.wordBreak = "break-all";
+
+    new Setting(div).addButton((button) => {
+      button.setButtonText(t("modal_qr_button")).setCta();
+      button.onClick(async () => {
+        try {
+          await navigator.clipboard.writeText(rawUri);
+          new Notice(t("modal_qr_button_notice"));
+        } catch {
+          textArea.focus();
+          textArea.select();
+          document.execCommand("copy");
+          new Notice(t("modal_qr_button_notice"));
+        }
+      });
+    });
+  }
+
+  onClose() {
+    const { contentEl } = this;
+    contentEl.empty();
+  }
+}
 
 class PasswordModal extends Modal {
   plugin: RemotelySavePlugin;
@@ -1470,6 +1540,95 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
         });
     }
 
+
+    //////////////////////////////////////////////////
+    // below for import and export settings
+    //////////////////////////////////////////////////
+
+    const importExportDiv = containerEl.createEl("div");
+    importExportDiv.createEl("h2", { text: t("settings_importexport") });
+
+    const importExportSetting = new Setting(importExportDiv)
+      .setName(t("settings_export"))
+      .setDesc(t("settings_export_desc"));
+    importExportSetting.settingEl.addClass("setting-need-wrapping");
+    importExportSetting
+      .addButton((button) => {
+        button.setButtonText(t("settings_export_all_button")).setCta();
+        button.onClick(() => {
+          new ExportSettingsUriModal(this.app, this.plugin, "all").open();
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText(t("settings_export_basic_and_advanced_button"));
+        button.onClick(() => {
+          new ExportSettingsUriModal(
+            this.app,
+            this.plugin,
+            "basic_and_advanced"
+          ).open();
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText(t("settings_export_onedrive_button"));
+        button.onClick(() => {
+          new ExportSettingsUriModal(this.app, this.plugin, "onedrive").open();
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText(t("settings_export_webdav_button"));
+        button.onClick(() => {
+          new ExportSettingsUriModal(this.app, this.plugin, "webdav").open();
+        });
+      });
+
+    let importSettingVal = "";
+    new Setting(importExportDiv)
+      .setName(t("settings_import"))
+      .setDesc(t("settings_import_desc"))
+      .addText((text) => {
+        text
+          .setPlaceholder("obsidian://remotely-save?func=settings&...")
+          .setValue("")
+          .onChange((val) => {
+            importSettingVal = val.trim();
+          });
+      })
+      .addButton((button) => {
+        button.setButtonText(t("settings_import_button"));
+        button.onClick(async () => {
+          if (importSettingVal === "") {
+            new Notice(t("settings_import_error_notice"));
+            return;
+          }
+          try {
+            const inputParams = parseUriByHand(importSettingVal);
+            const parsed = importSettingsUri(
+              inputParams,
+              this.app.vault.getName()
+            );
+            if (parsed.status === "error" || parsed.result === undefined) {
+              new Notice(parsed.message);
+            } else {
+              this.plugin.settings = mergeImportedSettings(
+                this.plugin.settings,
+                parsed.result
+              );
+              await this.plugin.saveSettings();
+              new Notice(
+                t("protocol_saveqr", {
+                  manifestName: this.plugin.manifest.name,
+                })
+              );
+              this.display();
+            }
+          } catch (e) {
+            new Notice(`${e}`);
+          } finally {
+            importSettingVal = "";
+          }
+        });
+      });
 
     //////////////////////////////////////////////////
     // below for debug
